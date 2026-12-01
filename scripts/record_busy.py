@@ -9,16 +9,18 @@ busy-data branch of this repository, which the data bot force-pushes as a single
   busy-pl.json       what the website reads: one character per hour of the week for each location,
                      "0"-"9" (share in use, 0 = quiet, 9 = all in use) or "-" (not enough samples yet)
 
-Times are Polish local time (EIPA's timestamps carry the offset). The bot runs every 30 minutes, so each
-hour of the week gets about two samples a week; an hour is shown after MIN_N samples (about 3 weeks).
-The average weighs recent weeks more (at most CAP samples count), so it follows changes over time.
+Times are Polish local time (EIPA's timestamps carry the offset). The bot is scheduled every 30 minutes,
+but GitHub runs it only about once an hour (~21 runs a day), so each hour of the week gets roughly one
+sample a week. To show something within about 3 weeks, each hour is shown as a weighted average with the
+hours on either side (1-2-1), once those three hours have MIN_N samples between them. That also smooths
+the bars. The average weighs recent weeks more (at most CAP samples count), so it follows changes over time.
 """
 import gzip, json, sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 CAP = 12            # newest ~6 weeks carry the average
-MIN_N = 6           # samples an hour of the week needs before it is shown (~3 weeks)
+MIN_N = 6           # samples an hour and its two neighbours need between them before it is shown (~3 weeks)
 SLOTS = 7 * 24
 MAX_AGE_H = 3       # a snapshot older than this is not recorded as "now"
 MIN_POINTS = 200    # fewer working points with a known state than this: something is wrong, skip
@@ -26,7 +28,7 @@ MAX_IN_USE = 0.6    # more than this share in use across Poland: the status valu
 
 README = """# Busy times (generated)
 
-Written by the data bot (`scripts/record_busy.py` on `main`) every 30 minutes and force-pushed as one commit.
+Written by the data bot (`scripts/record_busy.py` on `main`) on every data run (about hourly) and force-pushed as one commit.
 Don't edit by hand. `busy-pl.json` is what the website reads; `state-pl.json.gz` holds the running averages.
 Source: live point status in Poland's EIPA register (Urząd Dozoru Technicznego).
 """
@@ -77,10 +79,20 @@ def update(state, snap):
     return True
 
 
+def hour_value(avg, n, i):
+    """Share in use (0-1000) at hour i, pooled with the hours either side (weights 1-2-1), or None."""
+    near = [((i + d) % SLOTS, 2 if d == 0 else 1) for d in (-1, 0, 1)]
+    if sum(n[j] for j, _ in near) < MIN_N:
+        return None
+    w = sum(n[j] * k for j, k in near)
+    return sum(avg[j] * n[j] * k for j, k in near) / w
+
+
 def site_file(state, snap):
     loc = {}
     for key, (avg, n) in state["loc"].items():
-        s = "".join(str(min(9, round(avg[i] * 9 / 1000))) if n[i] >= MIN_N else "-" for i in range(SLOTS))
+        vals = [hour_value(avg, n, i) for i in range(SLOTS)]
+        s = "".join("-" if v is None else str(min(9, round(v * 9 / 1000))) for v in vals)
         if s.strip("-"):
             loc[key] = s
     known = sum(k for _, k in snap["loc"].values())
