@@ -675,3 +675,25 @@ html.route-on #kwhRow{display:none!important}
   background:linear-gradient(135deg,#3d6bff,#2a33d9);box-shadow:0 0 0 2px rgba(255,255,255,.85),0 4px 14px rgba(61,107,255,.5)}
 .trip-go{display:flex;align-items:center;justify-content:center;text-decoration:none;margin-top:10px;width:100%;min-height:52px}
 html.route-on .panel .filters{display:none!important}
+
+/* "I'm parked here anyway" switch: Best Charge only */
+html.route-on #parkRow{display:none!important}
+.d-sub[hidden]{display:none}
+/* free spots under the Best Charge results: listed, not ranked */
+.res-head.free-head{margin-top:16px;line-height:1.45}
+.pick.free{border-style:dashed}
+.pick.free .amt{color:var(--free);font-size:16px}
+/* busy times (Poland) in the station card */
+.busy{margin-top:12px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:10px 12px}
+.busy-h{font-size:13px;color:var(--muted)}
+.busy-h b{color:var(--ink);font-weight:600}
+.busy-days{display:flex;gap:4px;margin-top:8px}
+.busy-days .bd{flex:1;min-width:0;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--muted);font-size:11px;font-weight:600;padding:6px 0;cursor:pointer}
+.busy-days .bd.on{background:linear-gradient(135deg,var(--brand),var(--brand2));color:#fff;border-color:transparent}
+.busy-bars{display:grid;grid-template-columns:repeat(18,1fr);grid-template-rows:64px;gap:3px;align-items:end;margin-top:10px}
+.busy-bars .bar{display:block;border-radius:3px 3px 1px 1px;background:#3d6bff;opacity:.8}
+.busy-bars .bar.nd{background:var(--line);opacity:.7}
+.busy-bars .bar.now{background:var(--accent);opacity:1}
+.busy-axis{display:grid;grid-template-columns:repeat(18,1fr);font-size:10px;color:var(--muted);margin-top:3px}
+.busy-msg{font-size:13px;color:var(--muted);margin-top:6px;line-height:1.45}
+.busy-note{font-size:11px;color:var(--muted);margin-top:8px}

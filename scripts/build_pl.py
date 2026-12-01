@@ -4,6 +4,9 @@ The download links are personal (they contain an access key), so they come from 
 EIPA_POOLS, EIPA_STATIONS, EIPA_POINTS, EIPA_DYNAMIC, EIPA_OPERATORS. EIPA limits downloads to
 10 per hour for static files and 240 per hour for the dynamic (price/status) file; this runs every 30 minutes.
 
+When BUSY_SNAPSHOT is set to a file path, it also writes how many working points are in use at each
+location right now (from networks that report live status); scripts/record_busy.py turns those into busy times.
+
 Output uses the same compact format as data/lt.json, with prices converted from złoty to euros at the
 European Central Bank's daily rate, plus each location's city and how it can be paid.
 
@@ -11,6 +14,7 @@ Usage: python scripts/build_pl.py            (downloads using the environment va
        python scripts/build_pl.py <folder>   (reads pools.json, stations.json, points.json, dynamic.json, operators.json)
 """
 import collections, gzip, json, os, re, sys, urllib.parse, urllib.request
+from datetime import datetime
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -28,6 +32,12 @@ PAY_FREE, PAY_CARD, PAY_CASH, PAY_WEB = 1, 4, 8, 128
 AUTH_NONE, AUTH_APP = 0, 32
 # our own "how to pay" bits, read by the app
 P_CARD, P_APP, P_NOREG, P_CASH = 1, 2, 4, 8
+# Live status in the dynamic file: status.availability 1 = the point works, status.status = in use or not.
+# EIPA's API documentation lists both only as 0/1. Reading 1 as "free" fits the data: points registered
+# years ago and never updated read 1/1, and most working points are free at any moment.
+# scripts/record_busy.py refuses to record if most points ever look in use, which would mean this is reversed.
+WORKS, FREE = 1, 1
+FRESH_HOURS = 24      # a network's last reported state counts if it reported any change in the last day
 
 
 def clean(s, limit):
@@ -102,6 +112,56 @@ def short_name(s):
 
 def money_pl(v):
     return f"{v:.2f}".replace(".", ",")
+
+
+def when(s):
+    try:
+        t = datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else None
+
+
+def loc_key(la, lo):
+    """Location key shared with the app: coordinates as in data/pl.json, five decimals."""
+    return f"{round(la, 5):.5f},{round(lo, 5):.5f}"
+
+
+def busy_snapshot(points, station, pool_by_id, dynamic, pub):
+    """Working points in use / working points with a known state, per location, right now.
+
+    Most networks report a point's state only when it changes, so a network's last reported states
+    count as current if it reported any change in the last FRESH_HOURS (networks that never report
+    are left out). Points that are out of order don't count.
+    """
+    gen = when(pub)
+    if gen is None:
+        return None
+    status = {d.get("point_id"): d.get("status") for d in dynamic.get("data", []) if isinstance(d.get("status"), dict)}
+    rows, last = [], {}
+    for pt in points:
+        st, s = station.get(pt.get("station_id")), status.get(pt.get("id"))
+        if not st or not s:
+            continue
+        ts = when(s.get("ts"))
+        if ts is None:
+            continue
+        pool = pool_by_id[st["pool"]]
+        rows.append((pool, s.get("availability"), s.get("status")))
+        last[pool["op"]] = max(last.get(pool["op"], ts), ts)
+    fresh = {op for op, ts in last.items() if (gen - ts).total_seconds() <= FRESH_HOURS * 3600}
+    loc, values = {}, collections.Counter()
+    for pool, works, st in rows:
+        if pool["op"] not in fresh:
+            continue
+        values[f"a{works}s{st}"] += 1
+        if works != WORKS or st not in (0, 1):
+            continue
+        v = loc.setdefault(loc_key(pool["la"], pool["lo"]), [0, 0])
+        v[1] += 1
+        if st != FREE:
+            v[0] += 1
+    return {"generated": pub, "networks": len(fresh), "values": dict(values), "loc": loc}
 
 
 def main():
@@ -226,6 +286,14 @@ def main():
     OUT.parent.mkdir(exist_ok=True)
     OUT.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     print(f"{len(rows)} Polish locations ({priced} with a price), rate {rate} PLN/EUR, units {dict(units.most_common(5))}")
+
+    snap_path = os.environ.get("BUSY_SNAPSHOT", "").strip()
+    if snap_path:
+        snap = busy_snapshot(points, station, pool_by_id, dynamic, pub)
+        if snap:
+            Path(snap_path).write_text(json.dumps(snap, separators=(",", ":")), encoding="utf-8")
+            print(f"Live status: {sum(v[1] for v in snap['loc'].values())} working points at {len(snap['loc'])} locations "
+                  f"from {snap['networks']} networks, values {snap['values']}")
 
 
 if __name__ == "__main__":

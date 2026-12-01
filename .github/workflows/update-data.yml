@@ -2,6 +2,7 @@ name: Update charging data
 
 # Every 30 minutes: download Lithuania's open charging data (Via Lietuva) and Poland's register (EIPA),
 # and commit data/lt.json and data/pl.json when prices or stations have changed.
+# Each run also adds Poland's live point status to the busy-times history on the busy-data branch.
 # EIPA allows 10 downloads per hour of each static file and 240 of the price file; this uses 2 of each.
 on:
   schedule:
@@ -12,6 +13,7 @@ on:
     paths:
       - "scripts/build_data.py"
       - "scripts/build_pl.py"
+      - "scripts/record_busy.py"
       - ".github/workflows/update-data.yml"
 
 permissions:
@@ -47,6 +49,7 @@ jobs:
           EIPA_STATIONS: ${{ secrets.EIPA_STATIONS }}
           EIPA_POINTS: ${{ secrets.EIPA_POINTS }}
           EIPA_DYNAMIC: ${{ secrets.EIPA_DYNAMIC }}
+          BUSY_SNAPSHOT: ${{ runner.temp }}/busy-pl-snapshot.json
         run: python scripts/build_pl.py
 
       - name: Commit what changed
@@ -66,3 +69,24 @@ jobs:
           git add $changed
           git commit -m "Update charging data"
           for i in 1 2 3; do git pull --rebase -q && git push -q && break; sleep 5; done
+
+      # Busy times: add this run's live status to the history on the busy-data branch, which the website
+      # reads. That branch is force-pushed as a single commit, so the history doesn't pile up in the repo.
+      - name: Record busy times (Poland)
+        if: steps.pl.outcome == 'success'
+        continue-on-error: true
+        env:
+          SNAPSHOT: ${{ runner.temp }}/busy-pl-snapshot.json
+        run: |
+          [ -f "$SNAPSHOT" ] || { echo "No live-status snapshot"; exit 0; }
+          git init -q "$RUNNER_TEMP/busy" && cd "$RUNNER_TEMP/busy"
+          git config user.name "data-bot"
+          git config user.email "data-bot@users.noreply.github.com"
+          git config http.https://github.com/.extraheader "$(git -C "$GITHUB_WORKSPACE" config --get http.https://github.com/.extraheader)"
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          if git fetch -q --depth=1 origin busy-data; then git checkout -q -B busy-data FETCH_HEAD; else git checkout -q --orphan busy-data; fi
+          python "$GITHUB_WORKSPACE/scripts/record_busy.py" "$SNAPSHOT" .
+          git add -A
+          if git diff --cached --quiet; then echo "Nothing new"; exit 0; fi
+          git commit -q --amend -m "Busy times (Poland)" 2>/dev/null || git commit -q -m "Busy times (Poland)"
+          git push -q -f origin busy-data
