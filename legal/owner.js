@@ -2,5 +2,5 @@
 window.OWNER = {
   name: "",          // e.g. "Vardas Pavardė" (the person or company responsible for the app)
   email: "",         // a contact email for privacy questions and data requests
-  updated: "2026-11-27"
+  updated: "2026-12-01"
 };

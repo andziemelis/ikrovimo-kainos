@@ -8,6 +8,9 @@ if (window.top !== window.self) { try { window.top.location = window.location.hr
 const MAP_STYLE = "https://tiles.openfreemap.org/styles/dark";
 const DATA_FILES = ["data/lt.json", "data/pl.json"];   // Lithuania (Via Lietuva) and Poland (EIPA, UDT)
 const SEARCH_KM = 25;          // look this far (straight line); the cost model decides what is worth it
+const FREE_KM = 8;             // free spots this close are listed under the results (not ranked: often customers only)
+// Busy times for Poland: built every 30 minutes by the data bot from EIPA's live status (scripts/record_busy.py)
+const BUSY_URL = "https://raw.githubusercontent.com/andziemelis/ikrovimo-kainos/busy-data/busy-pl.json";
 const ROAD_FACTOR = 1.3;       // roads are ~30% longer than a straight line
 const CAR_DEFAULTS = { cons: 17, wear: 0.05, timeVal: 6 }; // kWh/100 km, €/km (tyres, servicing, depreciation), €/h
 const speedFor = km => km < 10 ? 30 : 55; // km/h: town driving vs. out-of-town
@@ -55,6 +58,7 @@ let L = [], DATA = null, FX = {}, selected = null, userPos = null, lastOrigin = 
 let homeLoc = store.get("home", null);              // [lat, lon] or null
 let car = { ...CAR_DEFAULTS, ...store.get("car", {}) };
 let fastOnly = store.get("fastOnly", false), hideUnknown = store.get("hideUnknown", false);
+let parkedAnyway = store.get("parkedAnyway", false);  // "I'm parked here anyway": time spent charging costs nothing
 // ---------- the driver's car (optional) ----------
 // row from data/cars.json: [brand, model, variant, year, battery kWh, kWh/100 km, AC max kW, DC max kW, ports]
 let myCar = store.get("myCar", null);
@@ -67,13 +71,21 @@ function offerPrice(o, l, fast) {
   if (l.kw > 22 && !carFitsDC(l)) return o.ac;   // the car can only use the slow (AC) side here
   return o.m;
 }
-// Effective charging power and time for this car at this station.
-function chargeTime(l, kwh) {
-  const fast = isFast(l);
+// Effective charging power and time for this car at this station, fast (DC) or slow (AC).
+function chargeTimeAs(l, kwh, fast) {
   let kw = fast ? l.kw : Math.min(l.kw, 22);
   if (myCar) kw = Math.min(kw, fast ? (myCar[7] || kw) : (myCar[6] || 11));
   const avg = fast ? kw * 0.7 : kw;                // fast charging slows down as the battery fills
   return { kw: Math.round(kw), min: Math.round(kwh / Math.max(avg, 1) * 60 / 5) * 5 };
+}
+const chargeTime = (l, kwh) => chargeTimeAs(l, kwh, isFast(l));
+const kmTxt = k => `${lang === "lt" ? k.toFixed(1).replace(".", ",") : k.toFixed(1)} km`;
+const fmtMin = m => m >= 90 ? (lang === "lt" ? `${String(Math.round(m / 30) / 2).replace(".", ",")} val.` : `${Math.round(m / 30) / 2} h`) : `${m} min`;
+// Cheapest slow (AC) price here: the AC tariff, or the only price when the site has no fast chargers.
+function slowPriceOf(l) {
+  let best = null, offer = null;
+  for (const o of l.offers) { const p = o.ac != null ? o.ac : l.kw <= 22 ? o.m : null; if (p != null && (best == null || p < best)) { best = p; offer = o; } }
+  return { p: best, o: offer };
 }
 function priceOf(l, fast = fastOnly) {
   let best = null, offer = null;
@@ -243,7 +255,8 @@ function select(i, fly = true) {
     parts.push(kwhPrice(p));
   }
   const ct = chargeTime(l, kwh);
-  const dur = ct.min >= 90 ? (lang === "lt" ? `${String(Math.round(ct.min / 30) / 2).replace(".", ",")} val.` : `${Math.round(ct.min / 30) / 2} h`) : `${ct.min} min`;
+  const dur = fmtMin(ct.min);
+  if (busyFor !== i) { busyFor = i; busyDay = null; }
   const timeLine = myCar ? t.chargeTimeCar(dur, ct.kw) : t.chargeTime(dur, ct.kw);
   const offers = l.offers.map(x => {
     const sub = [x.ac != null && t.slowFrom(money(x.ac)), x.dc != null && t.fastFrom(money(x.dc))].filter(Boolean).join(" · ");
@@ -261,6 +274,8 @@ function select(i, fly = true) {
       <span class="tag" style="background:${colourOf(p)}">${levelOf(p)}</span></div>
     <div class="d-sub">${timeLine}${o && l.offers.length > 1 && p != null ? " · " + t.cheapestVia(esc(o.op)) : ""}</div>
     ${myCar && l.kw > 22 && !carFitsDC(l) ? `<div class="d-sub">${t.dcIncompatible}</div>` : ""}
+    <div class="d-sub" id="plugHint">${t.plugHint(l.n, t.points(l.n))}</div>
+    ${l.cc === "PL" ? `<div class="busy" id="busyBox"></div>` : ""}
     <div class="swipe" id="swipe">
       <span class="swipe-label"><span id="swipeTxt">${t.slideToNav}</span><span class="chev" aria-hidden="true">›››</span></span>
       <button class="swipe-thumb" id="swipeThumb" aria-label="${t.navigate}"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M5 12h13M13 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
@@ -280,7 +295,62 @@ function select(i, fly = true) {
   if ($("changeApp")) $("changeApp").onclick = () => { store.set("navApp", null); navigate(l); };
   setupSwipe(l);
   $("detail").querySelectorAll("[data-pay]").forEach(a => a.addEventListener("click", () => logCharge(l.i)));
+  if (l.cc === "PL") {
+    renderBusy(l);
+    if (!BUSY) loadBusy().then(() => renderBusy(l), () => renderBusy(l, true));
+  }
   if (fly) cinematicTo(l);
+}
+
+// ---------- busy times (Poland) ----------
+// One character per hour of the week (Monday 0:00 first, Polish time): "0"–"9" = share of working points
+// usually in use, "-" = not enough data yet. Loaded the first time a Polish station is opened.
+let BUSY = null, busyLoad = null, busyFor = null, busyDay = null;
+function loadBusy() {
+  if (!busyLoad) busyLoad = fetch(BUSY_URL, { cache: "no-cache" }).then(r => {
+    if (r.status === 404) return { loc: {} };      // nothing recorded yet
+    if (!r.ok) throw new Error(r.status);
+    return r.json();
+  }).then(d => { BUSY = d && typeof d.loc === "object" && d.loc ? d : { loc: {} }; }).catch(e => { busyLoad = null; throw e; });
+  return busyLoad;
+}
+const busyKey = l => `${l.la.toFixed(5)},${l.lo.toFixed(5)}`;
+function polishNow() {     // weekday (0 = Monday) and hour in Poland, where the busy times are recorded
+  try {
+    const parts = new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/Warsaw", weekday: "short", hour: "numeric", hourCycle: "h23" }).formatToParts(new Date());
+    const wd = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].indexOf(parts.find(x => x.type === "weekday").value);
+    const h = +parts.find(x => x.type === "hour").value;
+    if (wd >= 0 && h >= 0 && h < 24) return { wd, h };
+  } catch {}
+  const d = new Date(); return { wd: (d.getDay() + 6) % 7, h: d.getHours() };
+}
+const busyLevel = c => c === "-" || c == null ? null : +c < 3 ? 0 : +c < 6 ? 1 : 2;   // quiet / a little busy / busy
+function renderBusy(l, failed = false) {
+  const box = $("busyBox"); if (!box || selected !== l.i) return;
+  const t = T(), head = `<div class="busy-h">${t.busyTitle}</div>`;
+  if (failed) { box.innerHTML = head + `<div class="busy-msg">${t.busyFail}</div>`; return; }
+  if (!BUSY) { box.innerHTML = head + `<div class="busy-msg">${t.busyLoading}</div>`; return; }
+  const s = BUSY.loc[busyKey(l)];
+  if (typeof s !== "string" || s.length !== 168) {
+    const since = BUSY.since ? new Date(BUSY.since) : null;
+    const young = !since || isNaN(since) || Date.now() - since < 21 * 864e5;
+    const sinceTxt = since && !isNaN(since) ? since.toLocaleDateString(lang === "lt" ? "lt-LT" : "en-GB", { day: "numeric", month: "long" }) : "";
+    box.innerHTML = head + `<div class="busy-msg">${young ? t.busyCollecting(sinceTxt) : t.busyNone}</div>`;
+    return;
+  }
+  $("plugHint").hidden = true;                   // real data beats the plug-count estimate
+  const now = polishNow(), day = busyDay ?? now.wd, H0 = 6, hours = [];
+  for (let h = H0; h < 24; h++) hours.push(h);
+  const vals = hours.map(h => s[day * 24 + h]), lvNow = busyLevel(s[now.wd * 24 + now.h]);
+  const bars = vals.map((c, j) => `<span class="bar${c === "-" ? " nd" : ""}${day === now.wd && hours[j] === now.h ? " now" : ""}" style="height:${c === "-" ? 4 : Math.max(8, Math.round(+c / 9 * 100))}%"></span>`).join("");
+  const axis = hours.map(h => `<span>${h % 3 === 0 ? h : ""}</span>`).join("");
+  const days = t.daysShort.map((d, i) => `<button type="button" class="bd${i === day ? " on" : ""}" data-bd="${i}" aria-pressed="${i === day}">${d}</button>`).join("");
+  box.innerHTML = `<div class="busy-h">${t.busyTitle}${lvNow != null ? ` · <b>${t.busyNow[lvNow]}</b>` : ""}</div>
+    <div class="busy-days">${days}</div>
+    ${vals.some(c => c !== "-") ? `<div class="busy-bars" aria-hidden="true">${bars}</div><div class="busy-axis" aria-hidden="true">${axis}</div>`
+      : `<div class="busy-msg">${t.busyDayNone}</div>`}
+    <div class="busy-note">${t.busyNote}</div>`;
+  box.querySelectorAll("[data-bd]").forEach(b => b.onclick = () => { busyDay = +b.dataset.bd; renderBusy(l); });
 }
 function closeDetail() { requestAnimationFrame(() => snapSheet(sheetState)); selected = null; refreshMap(false); $("detail").hidden = true; $("home").hidden = false; $("home").classList.remove("enter"); void $("home").offsetWidth; $("home").classList.add("enter"); }
 
@@ -410,6 +480,20 @@ function tripCost(straightKm, price, kwh) {
   const trip = price * driveKwh + road * car.wear + road / speedFor(oneWay) * car.timeVal;
   return { road, oneWay, charge: price * kwh, trip, total: price * kwh + trip };
 }
+// Best Charge ranks by the total above plus the time spent charging (at your time value),
+// unless you're parked there anyway. Where a site has both, fast and slow are compared and the better one is used.
+function bestWay(l, straightKm, kwh) {
+  const ways = [];
+  if (isFast(l)) { const f = priceOf(l, true); if (f.p != null && f.p > 0) ways.push({ ...f, fast: true }); }
+  if (!fastOnly) { const s = slowPriceOf(l); if (s.p != null && s.p > 0) ways.push({ ...s, fast: false }); }
+  let best = null;
+  for (const w of ways) {
+    const c = tripCost(straightKm, w.p, kwh), ct = chargeTimeAs(l, kwh, w.fast);
+    const score = c.total + (parkedAnyway ? 0 : ct.min / 60 * car.timeVal);
+    if (!best || score < best.score) best = { ...w, c, ct, score };
+  }
+  return best;
+}
 
 // ---------- where the driver starts from ----------
 function setOriginMarker(pos, kind) {
@@ -444,23 +528,30 @@ async function bestCharge() {
   const [oLa, oLo] = origin.pos;
   const pool = L.filter(l => !fastOnly || isFast(l)).map(l => ({ l, d: km(oLa, oLo, l.la, l.lo), ...priceOf(l) }))
     .filter(x => x.d <= SEARCH_KM && x.p != null);
-  // free spots are usually for customers or residents only, so they're mentioned but not recommended
-  const freeN = pool.filter(x => x.p === 0 && x.d <= 8).length;
-  const paid = pool.filter(x => x.p > 0).map(x => ({ ...x, c: tripCost(x.d, x.p, kwh) }));
-  if (!paid.length) { $("results").innerHTML = `<div class="note">${t.noneNear(SEARCH_KM)}</div>`; return; }
+  // Free spots are often for customers or residents only, and would win every ranking, which would send
+  // everyone to the same few chargers. So they're listed under the results, nearest first, but not ranked.
+  const free = pool.filter(x => x.p === 0 && x.d <= FREE_KM).sort((a, b) => a.d - b.d), freeTop = free.slice(0, 3);
+  const paid = pool.filter(x => x.p > 0).map(x => ({ ...x, ...bestWay(x.l, x.d, kwh) })).filter(x => x.c);
+  if (!paid.length) {
+    pinned = new Set(freeTop.map(x => x.l.i)); refreshMap(false); lastPicks = new Map(); drawLinks(origin.pos, []);
+    $("results").innerHTML = `<div class="note">${t.noneNear(SEARCH_KM)}</div>` + freeHTML(freeTop, free.length);
+    wirePicks(); return;
+  }
   const nearest = paid.reduce((a, b) => b.d < a.d ? b : a);   // what most people would do without the app
-  paid.sort((a, b) => a.c.total - b.c.total);
+  paid.sort((a, b) => a.score - b.score);
   const top = [];
   for (const x of paid) { if (top.every(y => km(y.l.la, y.l.lo, x.l.la, x.l.lo) > 0.5)) top.push(x); if (top.length === 3) break; }
-  pinned = new Set(top.map(x => x.l.i)); refreshMap(false);
+  pinned = new Set([...top, ...freeTop].map(x => x.l.i)); refreshMap(false);
   lastPicks = new Map(top.map(x => [x.l.i, { op: x.o.op, total: x.c.total, save: Math.max(0, nearest.c.total - x.c.total) }]));
   drawLinks(origin.pos, top.map((x, n) => ({ l: x.l, best: n === 0 })));
-  // Kept deliberately short: one total, where, and the saving. The breakdown lives in the station card.
-  $("results").innerHTML = `<div class="res-head">${t.resultsHead}</div>` + top.map((x, n) => {
+  // Kept deliberately short: one total, where, how long, and the saving. The breakdown lives in the station card.
+  $("results").innerHTML = `<div class="res-head">${parkedAnyway ? t.resultsHeadParked : t.resultsHead}</div>` + top.map((x, n) => {
     const saving = nearest.c.total - x.c.total;
     const extra = x === nearest ? t.isNearest : saving > 0.2 ? t.saves(money(saving)) : "";
-    return pickHTML(x, n, `${x.c.oneWay.toFixed(1)} km${extra ? ` · <em>${extra}</em>` : ""}`);
-  }).join("");
+    const bits = [kmTxt(x.c.oneWay), t.chargeFor(fmtMin(x.ct.min))];
+    if (x.l.n === 1) bits.push(t.onePoint);
+    return pickHTML(x, n, bits.join(" · ") + (extra ? ` · <em>${extra}</em>` : ""));
+  }).join("") + freeHTML(freeTop, free.length);
   wirePicks();
   const b = new maplibregl.LngLatBounds([oLo, oLa], [oLo, oLa]);
   top.forEach(x => b.extend([x.l.lo, x.l.la]));
@@ -475,6 +566,20 @@ function wirePicks() {
     const nav = e.target.closest("[data-nav]");
     if (nav) { e.stopPropagation(); const l2 = L[+nav.dataset.nav], app = store.get("navApp", null); if (app) goTo(l2, app); else navigate(l2); } else select(+el.dataset.i);
   }));
+}
+// Free spots near you: listed under the results, not ranked.
+function freeHTML(list, total) {
+  if (!list.length) return "";
+  const t = T(), kwh = +$("kwh").value;
+  return `<div class="res-head free-head">${t.freeHead(total)}</div>` + list.map((x, n) => {
+    const ct = chargeTime(x.l, kwh);
+    const meta = [kmTxt(x.d * ROAD_FACTOR), `${ct.kw} kW`, t.chargeFor(fmtMin(ct.min)), t.points(x.l.n)].join(" · ");
+    return `<div class="pick free" data-i="${x.l.i}" style="animation-delay:${(n + 3) * 80}ms">
+      <div class="amt">${t.free}</div>
+      <div class="meta"><b>${esc(x.o.op)}</b><span>${meta}</span></div>
+      <button class="nav-mini" data-nav="${x.l.i}" aria-label="${t.navigate}"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M21 3 3 10.5l7.2 2.3L12.5 20z"/></svg></button>
+    </div>`;
+  }).join("");
 }
 const pickHTML = (x, n, metaLine) => `<div class="pick${n === 0 ? " first" : ""}" data-i="${x.l.i}" style="animation-delay:${n * 80}ms">
       <div class="amt" data-v="${x.c.total}">${money(x.c.total)}</div>
@@ -1238,11 +1343,19 @@ function setUpdated() {
   const d = new Date(DATA.pub).toLocaleString(lang === "lt" ? "lt-LT" : "en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
   $("updated").textContent = T().updated(d);
 }
-function setChips() { $("unkChip").classList.toggle("on", hideUnknown); }
+function setChips() {
+  $("unkChip").classList.toggle("on", hideUnknown);
+  $("parkChip").classList.toggle("on", parkedAnyway); $("parkChip").setAttribute("aria-pressed", String(parkedAnyway));
+}
 $("langBtn").onclick = () => { lang = lang === "lt" ? "en" : "lt"; store.set("lang", lang); applyLang(); };
 $("infoBtn").onclick = () => { $("carModal").hidden = true; $("infoModal").hidden = false; };
 $("infoModal").addEventListener("click", e => { if (e.target.id === "infoModal") $("infoModal").hidden = true; });
 $("unkChip").onclick = () => { hideUnknown = !hideUnknown; store.set("hideUnknown", hideUnknown); setChips(); refreshMap(); };
+$("parkChip").onclick = () => {
+  parkedAnyway = !parkedAnyway; store.set("parkedAnyway", parkedAnyway); setChips();
+  toast(parkedAnyway ? T().parkedOn : T().parkedOff, 3500);
+  if ($("results").innerHTML && !route) bestCharge();
+};
 $("bestBtn").onclick = () => route ? routeBest() : bestCharge();
 $("kwh").onchange = () => { store.set("kwhAuto", !!myCar && $("kwh").selectedIndex === 0); refreshMap(false); if ($("results").innerHTML) rerun(); if (selected != null) select(selected, false); };
 
